@@ -32,7 +32,7 @@ a runtime that needs dependency resolution and patching on every base-image upda
 | | Python (before) | Rust (now) |
 |---|---|---|
 | Memory footprint | ~50 MB+ with all modules loaded | **~9.6 MB** RSS (measured, idle) |
-| Container image | `python:3.12-slim` + pip deps → **232 MB** | `debian:bookworm-slim` + binary → **142 MB** |
+| Container image | `python:3.12-slim` + pip deps → **232 MB** | `gcr.io/distroless/cc-debian12` + binary → **52 MB** |
 | Binary / deps | `requirements.txt`, venv, interpreter in the image | one **11 MB** binary, `Cargo.lock` |
 | Container start → `/health` | ~1 s (plus interpreter warm-up) | **~3 s** including container start (measured) |
 | Idle CPU | ~0.1–1 % (event loop + GC) | **0.00 %** (measured) |
@@ -49,9 +49,9 @@ Why that matters here:
   Python process plus its dependency tree was the second-heaviest thing in the stack (after
   Ollama); the Rust binary now uses a small fraction of that, which leaves headroom for the LLM
   and the other containers on the same host.
-- **No runtime to patch.** The image is a slim Debian plus a single binary — no pip resolution at
-  build time, no virtualenv, no drift between the host and the container, and one less
-  interpreter layer to keep patched.
+- **No runtime to patch.** The image is a distroless base plus a single binary — no pip resolution at
+  build time, no virtualenv, no shell, no package manager, no drift between the host and the
+  container, and one less interpreter layer to keep patched.
 - **Predictable behaviour under bursts.** The webhook answers `200` immediately and processes in
   the background; tokio handles the burst without a thread per request and without the GIL
   getting in the way of the SQLite/MySQL/HTTP work.
@@ -77,7 +77,7 @@ toolchain — though the Docker build means nobody needs Rust installed locally 
 
 | Area | Change |
 |---|---|
-| Runtime | The Python bot is gone — one Rust binary (`erlbrew-bot`) in a `debian:bookworm-slim` image. `Dockerfile` is the canonical build; the compose healthcheck calls `/usr/local/bin/bot --health-check`. |
+| Runtime | The Python bot is gone — one Rust binary (`erlbrew-bot`) in a `gcr.io/distroless/cc-debian12` image. `Dockerfile` is the canonical build; the compose healthcheck calls `/usr/local/bin/bot --health-check`. |
 | Database | A database created by the old Python bot is migrated automatically on startup (renamed columns + copy of `event_forms` / `event_leads`), so an existing `data/erlbrew.db` keeps working. |
 | LLM | `OLLAMA_THINK=false` and the other Ollama tuning variables are now honoured, the model is warmed at startup and kept resident: warm answers take ~1 s instead of timing out with `ollama request failed`. |
 | Chat | Acknowledgements and closings ("thank you", "ok", "sige", 👍) get one warm closing line instead of the cold LLM fallback. |
@@ -161,7 +161,7 @@ toolchain — though the Docker build means nobody needs Rust installed locally 
 | `src/state.rs` | shared `App` state |
 | `faq.yaml`, `knowledge.md` | owner-editable content (placeholders included) |
 | `Cargo.toml`, `Cargo.lock` | Rust project configuration and lockfile |
-| `Dockerfile` | multi-stage Rust build (builder + `debian:bookworm-slim`) |
+| `Dockerfile` | multi-stage Rust build (builder + `gcr.io/distroless/cc-debian12`) |
 
 ## Build & test
 
@@ -209,11 +209,18 @@ docker compose up -d --build
 ```
 
 The image is built in two stages: `rust:1-bookworm` compiles the binary, then
-`debian:bookworm-slim` runs it with only `ca-certificates`. Compose runs the
+`gcr.io/distroless/cc-debian12` runs it — no shell, no package manager, no
+`apt-get`, just glibc/libgcc/OpenSSL, CA certificates and the one shared library
+the binary needs (`libz.so.1`, copied over from the builder because
+`mysql_async` links the system zlib). Compose runs the
 container as UID/GID `1000:1000` so the `./data` bind mount (SQLite + editable
 files) is writable by the host user. Resource limits are `cpus: 0.60` /
 `memory: 256M`, logs are capped (5 MB × 2), and the healthcheck calls
 `/usr/local/bin/bot --health-check`.
+
+> **No shell in the runtime image.** `docker exec -it erlbrew-bot sh` cannot work —
+> there is no `/bin/sh`. Use `docker logs erlbrew-bot` (JSON logs) and the
+> `/admin/*` + `/health` endpoints instead.
 
 `data/` is bind-mounted so `faq.yaml`, `knowledge.md`, `privacy.html` and the
 SQLite DB survive rebuilds and are editable live.
